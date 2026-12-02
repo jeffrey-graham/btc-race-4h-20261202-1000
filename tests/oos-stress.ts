@@ -1,9 +1,9 @@
-// 325-Scenario Out-Of-Sample 4-Hour Stress Suite for StrataScalp (strictly single-worker sequential).
+// 326-Scenario Out-Of-Sample 4-Hour Stress Suite for StrataScalp (strictly single-worker sequential).
 // Evaluates:
 //   - 300 unseen randomized synthetic 4-hour (240-bar) scenarios across 10 regimes (30 seeds each):
 //       bull, bear, v_reversal, inverted_v, choppy_range, flash_crash, dead_flat,
 //       shallow_depth, double_fees_2x, missing_gaps
-//   - 25 rolling real 4-hour (240-bar) slices shifted every 48 bars when --dev-bars <path.ndjson.gz> is passed.
+//   - 26 rolling real 4-hour (240-bar) slices shifted every 48 bars when --dev-bars <path.ndjson.gz> is passed.
 //
 // Usage:
 //   node tests/oos-stress.ts [--dev-bars <path/to/CBBTC.ndjson.gz>]

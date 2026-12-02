@@ -59,7 +59,7 @@ export interface SignalSnapshot {
 }
 
 export interface StrataConfig {
-  /** Target realized filled trades inside a 240-bar race window (+2 safety buffer above 20). */
+  /** Target realized filled trades inside a 240-bar race window (authoritative fills only). */
   readonly targetTrades: number;
   /** Scored bar sequence by which compliance pacing aims to have completed all targetTrades. */
   readonly complianceDeadlineSeq: number;
@@ -77,6 +77,8 @@ export interface StrataConfig {
   readonly trendMaxRet20Bps: number;
   /** Minimum Lo-MacKinlay VR(50, 8) required for TREND entry. */
   readonly trendMinVr8: number;
+  /** Minimum 35-bar Kaufman Signed Efficiency Ratio required for TREND entry. */
+  readonly trendMinSer35: number;
   /** Minimum unrealized gain (bps) on tranche 1 before adding tranche 2. */
   readonly trendTranche2GainBps: number;
   /** Maximum estimated round-trip friction (bps) permitted for discretionary TREND entries. */
@@ -96,8 +98,8 @@ export interface StrataConfig {
 }
 
 export const DEFAULT_CONFIG: StrataConfig = Object.freeze({
-  targetTrades: 22,
-  complianceDeadlineSeq: 228,
+  targetTrades: 20,
+  complianceDeadlineSeq: 224,
   complianceHardStopSeq: 239,
   softDrawdownThrottle: 0.03,
   hardDrawdownHalt: 0.08,
@@ -105,6 +107,7 @@ export const DEFAULT_CONFIG: StrataConfig = Object.freeze({
   trendMinRetBps: 51.0,
   trendMaxRet20Bps: 93.0,
   trendMinVr8: 1.01,
+  trendMinSer35: 0.16,
   trendTranche2GainBps: 9.0,
   maxTrendRtCostBps: 32.0,
   maxRevertRtCostBps: 36.0,

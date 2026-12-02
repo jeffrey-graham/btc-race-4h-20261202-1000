@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import { StrataScalpStrategy } from '../src/strategy.ts';
 import { effectiveDepthUsdc, parseBarSample } from '../src/filters.ts';
-import { runSim, type SimBarInput } from './sim-engine.ts';
-import type { Bar } from '../vendor/makefun-bars.ts';
+import { buildHello, runSim, type SimBarInput } from './sim-engine.ts';
+import { BarsState, type Bar, type Batch, type Fill } from '../vendor/makefun-bars.ts';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -323,6 +323,215 @@ test('10. Zero below_min_notional / max_weight / insufficient_cash rejects on st
   assert.equal(res.compliant, true);
   assert.equal(res.rejected, 0, `expected 0 rejects on bull partial-trim run, got ${JSON.stringify(res.rejectReasons)}`);
   assert.ok(res.netPnlUsdc > 10.0, `expected strong positive PnL on clean +4% bull trend, got $${res.netPnlUsdc.toFixed(2)}`);
+});
+
+test('11. Rejected partial trim emits 0 phantom reloads; confirmed trim allows <= 1 reload respecting cash reserve & DD throttle', async () => {
+  const driveToTrendTrim = (
+    injectTrimOutcome: 'rejected' | 'filled_ok' | 'filled_low_cash' | 'filled_soft_dd',
+  ) => {
+    const t0 = 1_796_300_000_000;
+    const hello = buildHello(t0 + 60_000);
+    const state = new BarsState(hello);
+    const bot = new StrataScalpStrategy();
+    bot.onHello(state);
+
+    let p = 60_000;
+    let cash = 1_000_000_000n;
+    let qty = 0n;
+    let cost = 0n;
+    let trimDecidedSeq = -1;
+    let pendingOrder: { side: 'buy' | 'sell'; amount: bigint; clientId: string; decidedT: number } | null =
+      null;
+    let reloadsAfterTrim = 0;
+
+    for (let seq = 0; seq < 95; seq++) {
+      const o = p;
+      const c = o * 1.00022;
+      const bar = makeBar(seq, o, c * 1.0001, o * 0.9999, c, 950_000, 950_000);
+      const wireBar: Bar = { symbol: 'CBBTC', ...bar };
+      const fills: Fill[] = [];
+
+      if (pendingOrder !== null) {
+        const isTargetTrim = trimDecidedSeq >= 0 && pendingOrder.side === 'sell';
+        if (isTargetTrim && injectTrimOutcome === 'rejected') {
+          fills.push({
+            client_id: pendingOrder.clientId,
+            symbol: 'CBBTC',
+            side: 'sell',
+            status: 'rejected',
+            reason: 'no_bar',
+            decided_bar: pendingOrder.decidedT,
+            fill_bar: bar.t,
+            price: '0',
+            qty: '0',
+            notional_quote_units: '0',
+            fee_quote_units: '0',
+          });
+        } else if (pendingOrder.side === 'buy') {
+          const pxBi = BigInt(bar.o);
+          const fillQty = (pendingOrder.amount * 10n ** 13n) / (pxBi * 10n ** 6n);
+          cash -= pendingOrder.amount;
+          qty += fillQty;
+          cost += pendingOrder.amount;
+          fills.push({
+            client_id: pendingOrder.clientId,
+            symbol: 'CBBTC',
+            side: 'buy',
+            status: 'filled',
+            reason: null,
+            decided_bar: pendingOrder.decidedT,
+            fill_bar: bar.t,
+            price: bar.o,
+            qty: fillQty.toString(),
+            notional_quote_units: pendingOrder.amount.toString(),
+            fee_quote_units: '0',
+          });
+        } else {
+          const pxBi = BigInt(bar.o);
+          const proceeds = (pendingOrder.amount * pxBi * 10n ** 6n) / 10n ** 13n;
+          cash += proceeds;
+          cost = (cost * (qty - pendingOrder.amount)) / qty;
+          qty -= pendingOrder.amount;
+          fills.push({
+            client_id: pendingOrder.clientId,
+            symbol: 'CBBTC',
+            side: 'sell',
+            status: 'filled',
+            reason: null,
+            decided_bar: pendingOrder.decidedT,
+            fill_bar: bar.t,
+            price: bar.o,
+            qty: pendingOrder.amount.toString(),
+            notional_quote_units: proceeds.toString(),
+            fee_quote_units: '0',
+          });
+          if (isTargetTrim && injectTrimOutcome === 'filled_low_cash') {
+            // Simulate low remaining cash ($150) where $104 reload would breach $115 trendCashReserveUsdc
+            cash = 150_000_000n;
+          }
+          if (isTargetTrim && injectTrimOutcome === 'filled_soft_dd') {
+            // Force >= 3.5% drawdown relative to peak equity
+            cash = cash > 60_000_000n ? cash - 60_000_000n : 0n;
+          }
+        }
+        pendingOrder = null;
+      }
+
+      const eq = cash + (qty * BigInt(bar.c) * 10n ** 6n) / 10n ** 13n;
+      const batch: Batch = {
+        type: 'batch',
+        seq,
+        t: bar.t,
+        bars: [wireBar],
+        fills,
+        account: {
+          cash_quote_units: cash.toString(),
+          positions:
+            qty > 0n
+              ? [{ symbol: 'CBBTC', qty: qty.toString(), cost_quote_units: cost.toString() }]
+              : [],
+          equity_quote_units: eq.toString(),
+        },
+      };
+      state.applyBatch(batch);
+      const orders = state.toOrders(bot.onBatch(state, batch));
+      state.recordOrders(orders);
+
+      if (orders.length > 0) {
+        const ord = orders[0]!;
+        if (ord.side === 'sell' && trimDecidedSeq < 0 && BigInt(ord.qty) < qty) {
+          trimDecidedSeq = seq;
+        } else if (trimDecidedSeq >= 0 && seq > trimDecidedSeq && seq <= trimDecidedSeq + 4 && ord.side === 'buy') {
+          reloadsAfterTrim += 1;
+        }
+        pendingOrder = {
+          side: ord.side,
+          amount: BigInt(ord.side === 'buy' ? ord.notional_quote_units : ord.qty),
+          clientId: ord.client_id,
+          decidedT: bar.t,
+        };
+      }
+      p = c;
+      if (trimDecidedSeq >= 0 && seq >= trimDecidedSeq + 4) break;
+    }
+
+    assert.ok(trimDecidedSeq >= 0, `expected a partial trim order to occur in scenario ${injectTrimOutcome}`);
+    return reloadsAfterTrim;
+  };
+
+  assert.equal(driveToTrendTrim('rejected'), 0, 'rejected partial trim must trigger 0 phantom reloads');
+  assert.equal(driveToTrendTrim('filled_ok'), 1, 'confirmed partial trim must trigger at most 1 reload');
+  assert.equal(driveToTrendTrim('filled_low_cash'), 0, 'reload must not breach trendCashReserveUsdc');
+  assert.equal(driveToTrendTrim('filled_soft_dd'), 0, 'reload must not fire under softDrawdownThrottle');
+});
+
+test('12. Expanding VR(50,8) activates early TREND breakout inside bars 36..50', async () => {
+  const bars: SimBarInput[] = [];
+  let p = 60_000;
+  for (let i = 0; i < 240; i++) {
+    const o = p;
+    // Smooth +2.2 bps/bar rise -> ~+80 bps by bar 36 with ret20 ~+44 bps (< 93) and VR(35,8) > 1.01
+    const c = o * 1.00022;
+    bars.push(makeBar(i, o, c * 1.00005, o * 0.99995, c, 950_000, 950_000));
+    p = c;
+  }
+
+  const res = await runSim(bars, new StrataScalpStrategy());
+  const t0 = bars[0]!.t - 60_000;
+  const earlyTrendBuys = res.fills.filter((f) => {
+    const barIdx = Math.round((f.decided_bar - t0) / 60_000) - 1;
+    return (
+      f.side === 'buy' &&
+      f.status === 'filled' &&
+      Number(f.notional_quote_units) >= 300_000_000 &&
+      barIdx >= 35 &&
+      barIdx <= 49
+    );
+  });
+  assert.ok(
+    earlyTrendBuys.length >= 1,
+    `expected TREND breakout buy inside bars 36..50 (decided seq 35..49), got ${earlyTrendBuys.length}`,
+  );
+  assert.equal(res.compliant, true);
+  assert.equal(res.rejected, 0);
+});
+
+test('13. Early >8% drawdown halt with < 10 trades still finishes >= 20 confirmed trades and 0 rejects', async () => {
+  const bars: SimBarInput[] = [];
+  let p = 60_000;
+  for (let i = 0; i < 240; i++) {
+    let o = p;
+    let c = p;
+    if (i < 48) {
+      // Trigger early TREND breakout (~$440 + $440) and hold straight into bar 48 gap
+      c = o * 1.00025;
+    } else if (i === 48) {
+      // Gap down -11% at bar 48 open while holding full TREND size -> forces > 8% portfolio DD with only 2-3 trades!
+      o = p * 0.89;
+      c = o * 0.995;
+    } else if (i < 60) {
+      c = o * 0.999;
+    } else {
+      c = o * (i % 2 === 0 ? 1.0001 : 0.9999);
+    }
+    bars.push(makeBar(i, o, Math.max(o, c) * 1.0001, Math.min(o, c) * 0.9999, c, 950_000, 950_000));
+    p = c;
+  }
+
+  const res = await runSim(bars, new StrataScalpStrategy());
+  assert.ok(res.maxDrawdownPct >= 8.0, `test setup must trigger >= 8% DD halt, got ${res.maxDrawdownPct.toFixed(2)}%`);
+  assert.ok(res.maxDrawdownPct <= 14.0, `DD must remain tightly bounded, got ${res.maxDrawdownPct.toFixed(2)}%`);
+  assert.equal(res.compliant, true, `must still finish compliant after early DD halt (trades=${res.trades})`);
+  assert.ok(res.trades >= 20, `expected >= 20 trades after early DD halt, got ${res.trades}`);
+  assert.equal(res.rejected, 0, `expected 0 rejects after early DD halt, got ${JSON.stringify(res.rejectReasons)}`);
+
+  // Ensure zero discretionary large buys (> $110) occur after bar 55 once DD halt is active
+  const t0 = bars[0]!.t - 60_000;
+  const postHaltLargeBuys = res.fills.filter((f) => {
+    const seq = Math.round((f.decided_bar - t0) / 60_000) - 1;
+    return f.side === 'buy' && seq > 55 && Number(f.notional_quote_units) > 110_000_000;
+  });
+  assert.equal(postHaltLargeBuys.length, 0, 'no discretionary large buys may fire after >8% DD halt');
 });
 
 async function main(): Promise<void> {

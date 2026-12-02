@@ -57,7 +57,10 @@ export class StrataScalpStrategy implements Bot {
   private trendCooldownUntil = -1;
   private revConsecLosses = 0;
   private trendConsecLosses = 0;
-  private lastTrimSeq = -999;
+  private pendingTrim = false;
+  private pendingReload = false;
+  private reloadEligibleSeq = -1;
+  private lastConfirmedTrimSeq = -999;
   private lastValidSnap: SignalSnapshot | null = null;
 
   constructor(config: Partial<StrataConfig> = {}) {
@@ -135,12 +138,18 @@ export class StrataScalpStrategy implements Bot {
       remNeeded > 0 &&
       scoredSeq < this.cfg.complianceHardStopSeq &&
       remBarsToDeadline <= remNeeded * 2 + 6;
+    const criticalDeadline = remBarsToDeadline <= remNeeded * 2 + 2;
+    const paceRampEnd = this.cfg.complianceDeadlineSeq - 6;
+    const paceRampSpan = Math.max(1, paceRampEnd - 35);
     const scheduledTrades =
-      scoredSeq <= 222
-        ? Math.ceil((this.cfg.targetTrades * Math.max(0, scoredSeq - 35)) / 185.0)
+      scoredSeq <= paceRampEnd
+        ? Math.ceil((this.cfg.targetTrades * Math.max(0, scoredSeq - 35)) / paceRampSpan)
         : this.cfg.targetTrades;
     const gentlePace =
-      remNeeded > 0 && scoredSeq >= 45 && scoredSeq <= 230 && this.filledTrades < scheduledTrades;
+      remNeeded > 0 &&
+      scoredSeq >= 45 &&
+      scoredSeq <= this.cfg.complianceDeadlineSeq + 2 &&
+      this.filledTrades < scheduledTrades;
 
     // 8. Missing or corrupt bar handling: stay calm unless hard compliance deadline requires action
     if (snap === null) {
@@ -149,7 +158,7 @@ export class StrataScalpStrategy implements Bot {
           const sell = buildFullSellOrder(state, this.symbol, URGENT_MAX_SLIPPAGE_BPS);
           return sell !== null ? [sell] : [];
         }
-        const fallbackOrder = this.buildComplianceBuy(state, cashUsdc, 0, true);
+        const fallbackOrder = this.buildComplianceBuy(state, cashUsdc, 0, true, criticalDeadline);
         if (fallbackOrder !== null) {
           this.pendingMode = 'PACE';
           this.paceStyle = 'IMP';
@@ -185,6 +194,7 @@ export class StrataScalpStrategy implements Bot {
       gentlePace,
       remNeeded,
       remBarsToDeadline,
+      criticalDeadline,
     );
     return entry !== null ? [entry] : [];
   }
@@ -215,6 +225,7 @@ export class StrataScalpStrategy implements Bot {
         } else {
           this.tranches += 1;
           if (this.pendingScaleIn) this.scaleInDone = true;
+          if (this.pendingReload) this.reloadEligibleSeq = -1;
           if (pos !== undefined && pos.qty > 0n) {
             const qtyAsset = Number(pos.qty) / 10 ** this.qtyScale;
             const costUsdc = quoteUnitsToUsdc(pos.cost, this.quoteScale);
@@ -226,7 +237,13 @@ export class StrataScalpStrategy implements Bot {
         }
       } else {
         this.openCashFlowUsdc += notionalUsdc;
-        if (heldQtyNow === 0n) {
+        if (heldQtyNow > 0n) {
+          // Confirm partial trim ONLY when an actual compliance trim sell fills and position stays open
+          if (this.mode === 'TREND' && this.pendingTrim) {
+            this.reloadEligibleSeq = scoredSeq;
+            this.lastConfirmedTrimSeq = scoredSeq;
+          }
+        } else {
           const closedMode = this.mode ?? 'PACE';
           const realizedUsdc = this.openCashFlowUsdc;
           if (closedMode === 'REVERT') {
@@ -252,14 +269,22 @@ export class StrataScalpStrategy implements Bot {
           this.peakPrice = 0;
           this.tranches = 0;
           this.scaleInDone = false;
+          this.reloadEligibleSeq = -1;
           this.openCashFlowUsdc = 0;
         }
       }
     }
 
-    // Always clear pending flags once the previous batch's fills have resolved
+    // Always clear single-bar pending flags once the previous batch's fills have resolved
     this.pendingMode = null;
     this.pendingScaleIn = false;
+    this.pendingTrim = false;
+    this.pendingReload = false;
+
+    // Expire unfulfilled reload eligibility after its 3-bar window
+    if (this.reloadEligibleSeq >= 0 && scoredSeq - this.reloadEligibleSeq > 3) {
+      this.reloadEligibleSeq = -1;
+    }
 
     // Defensive sync if position was flattened externally or state disagrees
     if (heldQtyNow === 0n && this.mode !== null) {
@@ -269,6 +294,7 @@ export class StrataScalpStrategy implements Bot {
       this.peakPrice = 0;
       this.tranches = 0;
       this.scaleInDone = false;
+      this.reloadEligibleSeq = -1;
       this.openCashFlowUsdc = 0;
     }
   }
@@ -305,7 +331,7 @@ export class StrataScalpStrategy implements Bot {
           URGENT_MAX_SLIPPAGE_BPS,
         );
         if (partial !== null) {
-          this.lastTrimSeq = scoredSeq;
+          this.pendingTrim = true;
           return partial;
         }
       }
@@ -413,7 +439,7 @@ export class StrataScalpStrategy implements Bot {
         heldValUsdc >= 250.0 &&
         holdBars >= 4 &&
         gainBps >= 5.0 &&
-        scoredSeq - this.lastTrimSeq >= 4
+        scoredSeq - this.lastConfirmedTrimSeq >= 4
       ) {
         const trimTarget = usdcToQuoteUnits(this.minNotionalUsdc + 4.0, this.quoteScale);
         const minRemain = usdcToQuoteUnits(this.minNotionalUsdc + 30.0, this.quoteScale);
@@ -425,23 +451,25 @@ export class StrataScalpStrategy implements Bot {
           clampSlippageBps(Math.max(400, rtEst + 250)),
         );
         if (partial !== null) {
-          this.lastTrimSeq = scoredSeq;
+          this.pendingTrim = true;
           return partial;
         }
       }
 
       if (
-        scoredSeq - this.lastTrimSeq >= 1 &&
-        scoredSeq - this.lastTrimSeq <= 3 &&
+        this.reloadEligibleSeq >= 0 &&
+        scoredSeq >= this.reloadEligibleSeq &&
+        scoredSeq - this.reloadEligibleSeq <= 3 &&
+        !this.pendingReload &&
+        drawdown < this.cfg.softDrawdownThrottle &&
         heldValUsdc < 860.0 &&
-        cashUsdc >= this.minNotionalUsdc + 5.0 &&
         snap.kfVelTStat > 0.25 &&
         gainBps > 3.0 &&
         snap.depthUsdc >= 200_000.0
       ) {
-        const reloadUsdc = Math.min(this.minNotionalUsdc + 4.0, cashUsdc);
+        const reloadUsdc = this.minNotionalUsdc + 4.0;
         const reloadRt = estimateRoundTripBps(reloadUsdc, snap.depthUsdc, this.feeBps, this.slippageBps);
-        if (reloadRt <= 30.0) {
+        if (cashUsdc - reloadUsdc >= this.cfg.trendCashReserveUsdc && reloadRt <= 30.0) {
           const buy = buildSafeBuyOrder(
             state,
             this.symbol,
@@ -450,6 +478,7 @@ export class StrataScalpStrategy implements Bot {
           );
           if (buy !== null) {
             this.pendingMode = 'TREND';
+            this.pendingReload = true;
             return buy;
           }
         }
@@ -472,11 +501,18 @@ export class StrataScalpStrategy implements Bot {
     gentlePace: boolean,
     remNeeded: number,
     remBarsToDeadline: number,
+    criticalDeadline: boolean,
   ): OrderInput | null {
     // Wait for initial indicator warmup or stand aside on discretionary entries under DD halt
     if (snap.barCount < 20 || drawdown >= this.cfg.hardDrawdownHalt) {
       if (hardPace && scoredSeq < this.cfg.complianceHardStopSeq) {
-        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, true);
+        const order = this.buildComplianceBuy(
+          state,
+          cashUsdc,
+          snap.depthUsdc,
+          true,
+          criticalDeadline,
+        );
         if (order !== null) {
           this.pendingMode = 'PACE';
           this.paceStyle = 'IMP';
@@ -502,8 +538,13 @@ export class StrataScalpStrategy implements Bot {
         snap.bodyBps <= -16.0 &&
         snap.clv < 0.28);
 
-    // Pillar A (REVERT): Concentrated Elastic Liquidity-Flush Snapback
-    if (scoredSeq >= this.revCooldownUntil && !bearWaterfall && snap.depthUsdc > 0) {
+    // Pillar A (REVERT): Concentrated Elastic Liquidity-Flush Snapback (contiguous bars only)
+    if (
+      snap.gapBars === 1 &&
+      scoredSeq >= this.revCooldownUntil &&
+      !bearWaterfall &&
+      snap.depthUsdc > 0
+    ) {
       const rtRef = estimateRoundTripBps(460.0, snap.depthUsdc, this.feeBps, this.slippageBps);
       const z3 = snap.ret3Bps / (snap.sigmaSlowBps * Math.sqrt(3.0));
       const z5 = snap.ret5Bps / (snap.sigmaSlowBps * Math.sqrt(5.0));
@@ -551,8 +592,9 @@ export class StrataScalpStrategy implements Bot {
       }
     }
 
-    // Pillar B (TREND): Adaptive Donchian Breakout with Anti-Climax Cap
+    // Pillar B (TREND): Adaptive Donchian Breakout with Anti-Climax Cap (contiguous bars only)
     if (
+      snap.gapBars === 1 &&
       snap.barCount >= 36 &&
       scoredSeq >= this.trendCooldownUntil &&
       !bearWaterfall &&
@@ -564,6 +606,7 @@ export class StrataScalpStrategy implements Bot {
         snap.donchianRetBps >= this.cfg.trendMinRetBps &&
         snap.ret20Bps <= this.cfg.trendMaxRet20Bps &&
         snap.vr8 >= this.cfg.trendMinVr8 &&
+        snap.ser35 >= this.cfg.trendMinSer35 &&
         snap.emaFast > snap.emaMid &&
         snap.bodyBps >= 0.0 &&
         rtRef <= this.cfg.maxTrendRtCostBps;
@@ -591,7 +634,13 @@ export class StrataScalpStrategy implements Bot {
 
     // Compliance Pacing (hard deadline guarantee first, then microstructure-timed gentle pacing)
     if (hardPace && scoredSeq < this.cfg.complianceHardStopSeq) {
-      const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, true);
+      const order = this.buildComplianceBuy(
+        state,
+        cashUsdc,
+        snap.depthUsdc,
+        true,
+        criticalDeadline,
+      );
       if (order !== null) {
         this.pendingMode = 'PACE';
         this.paceStyle = 'IMP';
@@ -599,16 +648,17 @@ export class StrataScalpStrategy implements Bot {
       }
     }
 
-    if (gentlePace && scoredSeq < 226) {
+    const gentleBuyCutoff = this.cfg.complianceDeadlineSeq - 2;
+    if (gentlePace && scoredSeq < gentleBuyCutoff) {
       if (snap.bodyBps >= 8.0) {
-        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, false);
+        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, false, false);
         if (order !== null) {
           this.pendingMode = 'PACE';
           this.paceStyle = 'IMP';
           return order;
         }
       } else if (!bearWaterfall && snap.ret5Bps <= -24.0 && snap.bodyBps >= 1.0) {
-        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, false);
+        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, false, false);
         if (order !== null) {
           this.pendingMode = 'PACE';
           this.paceStyle = 'DIP';
@@ -618,7 +668,7 @@ export class StrataScalpStrategy implements Bot {
         (remBarsToDeadline <= remNeeded * 3 + 12 && snap.bodyBps >= 1.0) ||
         remBarsToDeadline <= remNeeded * 2 + 16
       ) {
-        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, false);
+        const order = this.buildComplianceBuy(state, cashUsdc, snap.depthUsdc, false, false);
         if (order !== null) {
           this.pendingMode = 'PACE';
           this.paceStyle = 'IMP';
@@ -635,6 +685,7 @@ export class StrataScalpStrategy implements Bot {
     cashUsdc: number,
     depthUsdc: number,
     urgent: boolean,
+    criticalDeadline: boolean,
   ): OrderInput | null {
     const targetUsdc = this.minNotionalUsdc + this.cfg.paceNotionalBufferUsdc;
     const minUnits = BigInt(state.hello.fees.min_notional_quote_units);
@@ -644,15 +695,17 @@ export class StrataScalpStrategy implements Bot {
     }
     if (desiredUnits < minUnits || cashUsdc < this.minNotionalUsdc) return null;
 
-    // On thin or degenerate books during urgent compliance, widen slippage so compliance cannot be rejected
+    // On thin/degenerate books or critical deadline bars, widen slippage so compliance cannot be rejected
     let maxSlip: number;
     if (depthUsdc <= 0) {
-      maxSlip = urgent ? URGENT_MAX_SLIPPAGE_BPS : 0;
       if (!urgent) return null;
+      maxSlip = URGENT_MAX_SLIPPAGE_BPS;
+    } else if (urgent && criticalDeadline) {
+      maxSlip = URGENT_MAX_SLIPPAGE_BPS;
     } else {
       const rtBps = estimateRoundTripBps(targetUsdc, depthUsdc, this.feeBps, this.slippageBps);
       maxSlip = urgent
-        ? clampSlippageBps(Math.max(500, rtBps + 400))
+        ? clampSlippageBps(Math.max(1200, rtBps + 600))
         : clampSlippageBps(Math.min(1200, Math.max(200, rtBps + 180)));
     }
 

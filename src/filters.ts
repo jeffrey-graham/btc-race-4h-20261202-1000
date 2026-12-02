@@ -315,10 +315,12 @@ export class SignalEngine {
 
   private varianceRatio(window: number, q: number): number {
     const n = this.closes.length;
-    if (n <= window) return 1.0;
-    const start = n - window - 1;
+    const minEffWin = Math.max(24, q * 3);
+    if (n - 1 < minEffWin) return 1.0;
+    const effWin = Math.min(window, n - 1);
+    const start = n - effWin - 1;
     let sum1 = 0;
-    const count1 = window;
+    const count1 = effWin;
     for (let i = start + 1; i < n; i++) {
       const r = Math.log(this.closes[i]! / this.closes[i - 1]!);
       sum1 += r * r;
@@ -327,7 +329,7 @@ export class SignalEngine {
     if (v1 < 1e-12) return 1.0;
 
     let sumQ = 0;
-    const countQ = window + 1 - q;
+    const countQ = effWin + 1 - q;
     for (let i = start + q; i < n; i++) {
       const rq = Math.log(this.closes[i]! / this.closes[i - q]!);
       sumQ += rq * rq;

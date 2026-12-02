@@ -130,17 +130,20 @@ export function buildDepthAwareExitOrder(
   if (heldQty <= 0n || close === null) return null;
 
   if (close > 0n && Number.isFinite(depthUsdc) && depthUsdc > 0) {
+    const quoteScale = state.hello.capital.quote_scale;
     const heldValUnits = state.value(symbol, heldQty, close);
-    const heldValUsdc = quoteUnitsToUsdc(heldValUnits, state.hello.capital.quote_scale);
+    const heldValUsdc = quoteUnitsToUsdc(heldValUnits, quoteScale);
     const minNotionalUnits = BigInt(state.hello.fees.min_notional_quote_units);
+    const splitBufferUnits = usdcToQuoteUnits(10, quoteScale);
+    const remainBufferUnits = usdcToQuoteUnits(2, quoteScale);
     const impactRatio = heldValUsdc / depthUsdc;
-    if (impactRatio >= 0.03 && heldValUnits >= minNotionalUnits * 2n + 10_000_000n) {
+    if (impactRatio >= 0.03 && heldValUnits >= minNotionalUnits * 2n + splitBufferUnits) {
       const halfUnits = heldValUnits / 2n;
       const partial = buildSafePartialSellOrder(
         state,
         symbol,
         halfUnits,
-        minNotionalUnits + 2_000_000n,
+        minNotionalUnits + remainBufferUnits,
         maxSlippageBps,
       );
       if (partial !== null) return partial;
